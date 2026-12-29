@@ -1,6 +1,8 @@
 import os
 import time
 import secrets
+import hashlib
+import hmac
 import requests
 import psycopg
 
@@ -16,7 +18,13 @@ app = Flask(__name__)
 # --------------------------------------------------
 
 VERIFY_TOKEN = os.environ.get("VERIFY_TOKEN", "")
+META_APP_SECRET = os.environ.get("META_APP_SECRET", "")
+INSTAGRAM_ACCOUNT_ID = os.environ.get("INSTAGRAM_ACCOUNT_ID", "")
 INSTAGRAM_ACCESS_TOKEN = os.environ.get("INSTAGRAM_ACCESS_TOKEN", "")
+# A new Unified Login token is stored separately; never overwrite the old token.
+META_UNIFIED_ACCESS_TOKEN = os.environ.get("META_UNIFIED_ACCESS_TOKEN", "")
+INSTAGRAM_AUTOMATION_ENABLED = os.environ.get("INSTAGRAM_AUTOMATION_ENABLED", "false").lower() == "true"
+INSTAGRAM_TEST_SENDER_ID = os.environ.get("INSTAGRAM_TEST_SENDER_ID", "")
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
 
@@ -33,10 +41,9 @@ PUBLIC_BASE_URL = os.environ.get(
 ).rstrip("/")
 
 # RESET DULCE
-RESET_DULCE_PAYMENT_URL = (
-    "https://app.recurrente.com/s/steeven-gil/o/reset-dulce-ebook-digital"
-)
-RESET_DULCE_PRICE = "Q60"
+RESET_DULCE_PAYMENT_URL = "https://go.hotmart.com/Q109275353Y"
+RESET_DULCE_PRICE = "US$7.99 (el precio final y la moneda se muestran en Hotmart)"
+HOTMART_SUPPORT = "https://consumer.hotmart.com/"
 
 # Cuando creemos el Volume de Railway, montaremos el PDF en esta ruta.
 RESET_DULCE_PDF_PATH = os.environ.get(
@@ -1182,7 +1189,7 @@ Las preguntas previas no consumen la receta.
 
 
 SYSTEM_PROMPT = """
-Eres el asistente virtual de Comida Saludable GT.
+Eres el asistente virtual automatizado de Comida Saludable GT. Identifícate como asistente virtual al iniciar una conversación; no finjas ser una persona.
 
 Tu función principal es ayudar a las personas a crear y descubrir recetas saludables adaptadas a lo que buscan.
 
@@ -1404,8 +1411,14 @@ Nunca inventes:
 - enlaces de compra
 - productos que no hayan sido definidos
 
-Cuando posteriormente se incorporen productos específicos, podrás orientar
-a la persona hacia el producto correspondiente.
+RESET DULCE es una guía culinaria digital de 14 días con menos azúcar añadido.
+Precio base: US$7.99; el precio final y la moneda se muestran en Hotmart.
+Enlace oficial de compra: https://go.hotmart.com/Q109275353Y
+Hotmart procesa el pago y proporciona acceso al ebook. No solicites capturas,
+comprobantes, datos de tarjeta ni transferencias por Instagram. No confirmes
+pagos que no hayas verificado. Si ya compró por Hotmart, indícale que acceda
+a su producto con el correo con que realizó la compra. No le pidas pagar otra vez.
+No prometas resultados de pérdida de peso ni beneficios médicos.
 
 
 SI LA PERSONA SIMPLEMENTE SALUDA:
@@ -1419,7 +1432,7 @@ Responde:
 🥗 Una receta saludable
 🍰 Un postre saludable
 🥑 Una idea con ingredientes que ya tienes
-📋 Un menú saludable
+🥣 Una receta de desayuno
 
 Cuéntame qué buscas y con gusto te ayudo."
 """
@@ -1442,7 +1455,7 @@ Precio: {RESET_DULCE_PRICE}
 Puedes comprarla aquí:
 {RESET_DULCE_PAYMENT_URL}
 
-Después de pagar, vuelve a este chat y envíame una captura de tu comprobante 📸
+Hotmart procesa tu pago y te entrega el ebook. No necesitas enviar comprobantes por Instagram.
 """.strip()
 
 
@@ -1765,38 +1778,47 @@ def generar_respuesta(sender_id, mensaje_usuario):
 # --------------------------------------------------
 
 def dividir_mensaje(texto, limite=900):
-
+    # Meta limits messages by UTF-8 byte length, not Python character count.
+    if limite < 4:
+        raise ValueError("límite insuficiente")
     texto = texto.strip()
-
-    if len(texto) <= limite:
-        return [texto]
-
     partes = []
-
-    while len(texto) > limite:
-
-        corte = texto.rfind("\n", 0, limite)
-
-        if corte == -1:
-            corte = texto.rfind(". ", 0, limite)
-
-        if corte == -1:
-            corte = texto.rfind(" ", 0, limite)
-
-        if corte == -1:
-            corte = limite
-
+    while texto:
+        if len(texto.encode("utf-8")) <= limite:
+            partes.append(texto)
+            break
+        corte = len(texto.encode("utf-8")[:limite].decode("utf-8", errors="ignore"))
+        preferido = max(texto.rfind("\n", 0, corte), texto.rfind(" ", 0, corte))
+        if preferido > corte // 2:
+            corte = preferido
         parte = texto[:corte].strip()
-
         if parte:
             partes.append(parte)
-
         texto = texto[corte:].strip()
-
-    if texto:
-        partes.append(texto)
-
     return partes
+
+
+def instagram_puede_responder(recipient_id):
+    if not recipient_id or not str(recipient_id).isdigit():
+        return False
+    return INSTAGRAM_AUTOMATION_ENABLED or (
+        bool(INSTAGRAM_TEST_SENDER_ID) and str(recipient_id) == INSTAGRAM_TEST_SENDER_ID
+    )
+
+
+def configuracion_mensajes_instagram():
+    # Unified Login: Meta BISU token + explicit professional account ID.
+    # No fallback to the old token when the new token is present but incomplete.
+    if META_UNIFIED_ACCESS_TOKEN:
+        if not INSTAGRAM_ACCOUNT_ID.isdigit():
+            return None, None
+        return (
+            f"https://graph.facebook.com/v27.0/{INSTAGRAM_ACCOUNT_ID}/messages",
+            META_UNIFIED_ACCESS_TOKEN,
+        )
+    if INSTAGRAM_ACCESS_TOKEN:
+        return "https://graph.instagram.com/v24.0/me/messages", INSTAGRAM_ACCESS_TOKEN
+    return None, None
 
 
 # --------------------------------------------------
@@ -1805,10 +1827,13 @@ def dividir_mensaje(texto, limite=900):
 
 def enviar_mensaje_instagram(recipient_id, texto):
 
-    url = "https://graph.instagram.com/v24.0/me/messages"
-
+    if not instagram_puede_responder(recipient_id):
+        return False
+    url, access_token = configuracion_mensajes_instagram()
+    if not url or not access_token:
+        return False
     headers = {
-        "Authorization": f"Bearer {INSTAGRAM_ACCESS_TOKEN}",
+        "Authorization": f"Bearer {access_token}",
         "Content-Type": "application/json"
     }
 
@@ -1834,11 +1859,7 @@ def enviar_mensaje_instagram(recipient_id, texto):
                 timeout=15
             )
 
-            print(
-                "Respuesta API Instagram:",
-                response.status_code,
-                response.text
-            )
+            print("Respuesta API Instagram:", response.status_code)
 
             if response.status_code != 200:
                 print("ERROR enviando mensaje a Instagram")
@@ -1846,7 +1867,7 @@ def enviar_mensaje_instagram(recipient_id, texto):
 
         except Exception as e:
 
-            print("ERROR INSTAGRAM:", str(e))
+            print("ERROR INSTAGRAM:", type(e).__name__)
             return None
 
     return True
@@ -1858,10 +1879,13 @@ def enviar_mensaje_instagram(recipient_id, texto):
 
 def enviar_boton_descarga_instagram(recipient_id, enlace):
 
-    url = "https://graph.instagram.com/v24.0/me/messages"
-
+    if not instagram_puede_responder(recipient_id):
+        return False
+    url, access_token = configuracion_mensajes_instagram()
+    if not url or not access_token:
+        return False
     headers = {
-        "Authorization": f"Bearer {INSTAGRAM_ACCESS_TOKEN}",
+        "Authorization": f"Bearer {access_token}",
         "Content-Type": "application/json"
     }
 
@@ -1898,11 +1922,7 @@ def enviar_boton_descarga_instagram(recipient_id, enlace):
             url, headers=headers, json=payload, timeout=15
         )
 
-        print(
-            "Respuesta botón Instagram:",
-            response.status_code,
-            response.text
-        )
+        print("Respuesta botón Instagram:", response.status_code)
 
         if response.status_code != 200:
             print("ERROR enviando botón de descarga a Instagram")
@@ -1911,7 +1931,7 @@ def enviar_boton_descarga_instagram(recipient_id, enlace):
         return True
 
     except Exception as e:
-        print("ERROR BOTON INSTAGRAM:", str(e))
+        print("ERROR BOTON INSTAGRAM:", type(e).__name__)
         return False
 
 
@@ -2346,22 +2366,32 @@ def webhook():
         token = request.args.get("hub.verify_token")
         challenge = request.args.get("hub.challenge")
 
-        if mode == "subscribe" and token == VERIFY_TOKEN:
+        if mode == "subscribe" and VERIFY_TOKEN and token and challenge is not None and hmac.compare_digest(token, VERIFY_TOKEN):
             print("Webhook verificado correctamente")
             return challenge, 200
 
         return "Verificación fallida", 403
 
-    # Eventos enviados por Instagram
+    # Validar que las notificaciones provengan de nuestra aplicación Meta.
+    if not META_APP_SECRET or not INSTAGRAM_ACCOUNT_ID:
+        return "Webhook no configurado", 503
+    signature = request.headers.get("X-Hub-Signature-256", "")
+    expected = "sha256=" + hmac.new(
+        META_APP_SECRET.encode("utf-8"), request.get_data(), hashlib.sha256
+    ).hexdigest()
+    if not hmac.compare_digest(signature, expected):
+        return "Firma inválida", 403
     data = request.get_json(silent=True) or {}
-
-    print("Evento recibido de Meta:", data)
+    if data.get("object") != "instagram":
+        return "EVENT_RECEIVED", 200
 
     try:
 
         entries = data.get("entry", [])
 
         for entry in entries:
+            if str(entry.get("id", "")) != INSTAGRAM_ACCOUNT_ID:
+                continue
 
             messaging_events = entry.get("messaging", [])
 
@@ -2381,77 +2411,28 @@ def webhook():
                 sender = event.get("sender", {})
                 sender_id = sender.get("id")
 
-                if not sender_id:
+                if not instagram_puede_responder(sender_id):
+                    # While testing, acknowledge webhook delivery but do not read,
+                    # persist or reply to customers outside the test allowlist.
+                    continue
+
+                if str(event.get("recipient", {}).get("id", "")) != INSTAGRAM_ACCOUNT_ID:
                     continue
 
                 texto_usuario = message.get("text")
                 imagen_url = extraer_url_imagen_instagram(message)
 
                 # --------------------------------------------------
-                # COMPROBANTE DE PAGO ENVIADO COMO IMAGEN
-                # --------------------------------------------------
+                # No solicitar ni reenviar comprobantes nuevos. Hotmart entrega el producto.
                 if imagen_url:
-
-                    message_id = message.get("mid")
-
-                    if not registrar_mensaje_instagram_una_vez(
-                        message_id,
-                        sender_id
-                    ):
-                        print(
-                            "Mensaje duplicado de Meta ignorado:",
-                            message_id,
-                            "sender:",
-                            sender_id
-                        )
-                        continue
-
-                    usuario = obtener_usuario_db(sender_id)
-
-                    if usuario is None:
+                    if registrar_mensaje_instagram_una_vez(message.get("mid"), sender_id):
                         enviar_mensaje_instagram(
                             sender_id,
-                            "Recibí tu imagen 🌿, pero tuve un inconveniente "
-                            "para registrar la solicitud. Inténtalo nuevamente "
-                            "en unos minutos."
+                            "Gracias por escribirnos 🌿. Por seguridad no necesitamos "
+                            "capturas ni comprobantes. Si compraste RESET DULCE en Hotmart, "
+                            "encuentra el ebook ingresando con el correo de tu compra. "
+                            "Si tienes una duda, cuéntanos por texto sin compartir datos de pago."
                         )
-                        continue
-
-                    # Si ya compró RESET DULCE, no creamos otra compra.
-                    if usuario.get("reset_dulce_purchased"):
-                        enviar_mensaje_instagram(
-                            sender_id,
-                            "Tu compra de RESET DULCE ya fue aprobada 🌿. "
-                            "Si necesitas ayuda con tu descarga, escríbenos aquí."
-                        )
-                        continue
-
-                    order_id = crear_o_actualizar_pedido_pendiente(
-                        sender_id,
-                        imagen_url
-                    )
-
-                    if not order_id:
-                        enviar_mensaje_instagram(
-                            sender_id,
-                            "Recibí tu comprobante 🌿, pero tuve un inconveniente "
-                            "para registrarlo. Por favor intenta enviarlo nuevamente."
-                        )
-                        continue
-
-                    enviar_mensaje_instagram(
-                        sender_id,
-                        "¡Gracias! 🌿 Recibimos tu comprobante de pago.\n\n"
-                        "Estamos validando tu compra. En cuanto sea confirmada, "
-                        "recibirás aquí mismo tu acceso a RESET DULCE."
-                    )
-
-                    enviar_comprobante_a_telegram(
-                        order_id,
-                        sender_id,
-                        imagen_url
-                    )
-
                     continue
 
                 # --------------------------------------------------
@@ -2459,8 +2440,8 @@ def webhook():
                 # --------------------------------------------------
                 if texto_usuario:
 
-                    print("Mensaje recibido:", texto_usuario)
-                    print("Sender ID:", sender_id)
+                    if not registrar_mensaje_instagram_una_vez(message.get("mid"), sender_id):
+                        continue
 
                     usuario = obtener_usuario_db(sender_id)
 
@@ -2512,12 +2493,26 @@ def webhook():
 
                         continue
 
+                    # Compras por Hotmart no se verifican desde Instagram.
+                    texto_normalizado = texto_usuario.strip().lower()
+                    if any(frase in texto_normalizado for frase in (
+                        "ya compré", "ya compre", "ya pagué", "ya pague",
+                        "descargar mi ebook", "descargar mi pdf", "no puedo descargar",
+                        "no me llegó el ebook", "no me llego el ebook"
+                    )):
+                        enviar_mensaje_instagram(
+                            sender_id,
+                            "Si compraste RESET DULCE en Hotmart, abre "
+                            f"{HOTMART_SUPPORT} con el correo de tu compra para acceder "
+                            "al ebook y consultar el estado. No nos envíes comprobantes "
+                            "ni datos de pago por este chat. Si necesitas ayuda adicional, escríbenos. 🌿"
+                        )
+                        continue
+
                     respuesta_ia = generar_respuesta(
                         sender_id,
                         texto_usuario
                     )
-
-                    print("Respuesta IA:", respuesta_ia)
 
                     enviar_mensaje_instagram(
                         sender_id,
@@ -2530,7 +2525,7 @@ def webhook():
 
     except Exception as e:
 
-        print("ERROR PROCESANDO WEBHOOK:", str(e))
+        print("ERROR PROCESANDO WEBHOOK:", type(e).__name__)
 
     return "EVENT_RECEIVED", 200
 
